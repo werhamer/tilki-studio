@@ -39,7 +39,7 @@ const cctx = comp.getContext('2d', { alpha: false });
 const screenSlot = { reader: null, frame: null, dirty: false, w: 0, h: 0 };
 const camSlot = { reader: null, frame: null, dirty: false, w: 0, h: 0 };
 
-let config = { fps: 60, resolution: 'source', videoOrder: ['h264'], quality: 'high' };
+let config = { fps: 60, resolution: 'source', videoOrder: ['h264'], quality: 'high', audioOnly: false };
 let layout = {
   cam: { enabled: false, shape: 'circle', size: 0.28, x: 0.86, y: 0.78, mirror: true },
   crop: null,
@@ -52,6 +52,7 @@ let session = null; // kodlayıcılar açıkken dolu
 let sessionStarting = false;
 let preparedVideo = null;
 let prepareTimer = null;
+let prepareWanted = false;
 let rec = null; // etkin kayıt (Sink)
 const replay = { enabled: false, seconds: 30, video: [], audio: [] };
 
@@ -210,7 +211,9 @@ function directRect() {
   if (!f) return null;
   if (layout.cam.enabled && camSlot.frame) return null;
   const r = sourceRect();
-  if (session && (r.w !== session.width || r.h !== session.height)) return null;
+  const targetW = session ? session.width : comp.width;
+  const targetH = session ? session.height : comp.height;
+  if (r.w !== targetW || r.h !== targetH) return null;
   return r;
 }
 
@@ -334,11 +337,14 @@ function encodeFrame(s, time, rect) {
 function h264Level(w, h, fps) {
   const fs = Math.ceil(w / 16) * Math.ceil(h / 16);
   const mbps = fs * fps;
-  if (fs <= 8704 && mbps <= 245760) return '28';
+  if (fs <= 1620 && mbps <= 40500) return '1f';
+  if (fs <= 3600 && mbps <= 108000) return '20';
+  if (fs <= 8192 && mbps <= 245760) return '28';
   if (fs <= 8704 && mbps <= 522240) return '2a';
   if (fs <= 22080 && mbps <= 589824) return '32';
   if (fs <= 36864 && mbps <= 983040) return '33';
-  return '34';
+  if (fs <= 36864 && mbps <= 2073600) return '34';
+  return '3c';
 }
 
 function codecStrings(codec, w, h, fps) {
@@ -543,6 +549,7 @@ function videoRequest() {
 }
 
 function discardPreparedVideo() {
+  clearTimeout(prepareTimer);
   const entry = preparedVideo;
   preparedVideo = null;
   if (!entry) return;
@@ -553,15 +560,19 @@ function discardPreparedVideo() {
 
 function scheduleVideoPreparation() {
   clearTimeout(prepareTimer);
-  if (session || sessionStarting) return;
+  if (session || sessionStarting || config.audioOnly || !prepareWanted) {
+    if (config.audioOnly) discardPreparedVideo();
+    return;
+  }
   const request = videoRequest();
   const key = JSON.stringify(request);
   if (screenSlot.frame && preparedVideo?.key === key) return;
   discardPreparedVideo();
-  if (!screenSlot.frame) return;
+  if (!screenSlot.frame || request.w <= 0 || request.h <= 0) return;
 
   // Sık değişen kaynak ve bölge boyutları durulana kadar bekle.
   prepareTimer = setTimeout(() => {
+    if (!prepareWanted || config.audioOnly || session || sessionStarting) return;
     const entry = { key, controller: new AbortController(), video: null, expiry: null };
     preparedVideo = entry;
     entry.promise = findVideoEncoder(request, entry.controller.signal).catch(() => null).then((video) => {
@@ -572,14 +583,18 @@ function scheduleVideoPreparation() {
       if (preparedVideo === entry) {
         entry.video = video;
         // Boşta tek bir kodlayıcı tut ve uzun süre kullanılmazsa bırak.
-        entry.expiry = setTimeout(discardPreparedVideo, 30000);
+        entry.expiry = setTimeout(() => {
+          prepareWanted = false;
+          discardPreparedVideo();
+        }, 30000);
       }
       return video;
     });
-  }, 180);
+  }, 120);
 }
 
 async function claimVideoEncoder(request) {
+  prepareWanted = false;
   clearTimeout(prepareTimer);
   if (preparedVideo?.key === JSON.stringify(request)) {
     const entry = preparedVideo;
@@ -620,6 +635,15 @@ async function pickAudioConfig(order, bitrate) {
 
 async function startSession(msg) {
   if (session) return sessionInfo();
+  if (!msg.audioOnly && !screenSlot.frame) {
+    // Kaynak yeni açıldıysa ilk gerçek video karesinin gelmesini bekle ki
+    // kayıt eski ya da boş tuval boyutuyla başlamasın.
+    const deadline = performance.now() + 2500;
+    while (!screenSlot.frame && performance.now() < deadline) {
+      await waitMs(25);
+    }
+    if (!screenSlot.frame) throw new Error('no-source');
+  }
   updateOutSize();
   sessionStarting = true;
   try {
@@ -705,6 +729,7 @@ async function openSession(msg, request) {
 
     s.t0 = performance.now();
     if (video) video.owner = s;
+    layoutDirty = true;
     session = s;
     updateEncoding();
     return sessionInfo();
@@ -844,6 +869,17 @@ const WRITE_HEAD = RING - KEEP_TAIL;
 const BLOCK = 960; // kodlayıcıya 20 ms'lik bloklar
 const LIVE_MS = 400; // bu kadar süre veri gelmeyen girdi "sessiz" sayılır, beklenmez
 const RESYNC_FRAMES = Math.round(SR * 0.04); // 40 ms'den büyük sapmada yeniden hizala
+// Saat kayması (USB mikrofonun kristali bilgisayar saatinden ~100-200 ppm farklı çalışır):
+// eskiden fark 40 ms'ye birikince araya SESSİZLİK yazılıyordu (= kayıtta duyulan kesinti +
+// yanlış alarm). Artık fark, duyulamayacak kadar küçük bir hız düzeltmesiyle eritilir.
+const DRIFT_ON = Math.round(SR * 0.006); // 6 ms'yi aşınca düzeltmeye başla
+const DRIFT_OFF = Math.round(SR * 0.001); // 1 ms'ye inince düzeltmeyi bırak
+const DRIFT_MAX = 0.0008; // en fazla %0,08 hız farkı (~1,4 sent; kulak duymaz)
+const REAL_GAP_MS = 30; // tek parçada bu kadar zaman damgası sıçraması = gerçek veri kaybı
+const CONCEAL_MAX = Math.round(SR * 0.12); // 120 ms'ye kadarki kopmalar duyulmadan örtülür
+const CONCEAL_SEG = Math.round(SR * 0.02); // dolgu için kullanılan son 20 ms
+const HIST = Math.round(SR * 0.05); // tutulan geçmiş: 50 ms
+const XF = Math.round(SR * 0.004); // yeni parçaya 4 ms çapraz geçiş
 
 const inputs = { mic: null, sys: null };
 const gains = { mic: 1, sys: 1 };
@@ -891,7 +927,7 @@ function advanceRingClear(mx) {
 
 function newDiag() {
   return {
-    frames: 0, chunks: 0, resyncs: 0, gapFrames: 0, maxLagMs: 0,
+    frames: 0, chunks: 0, resyncs: 0, gapFrames: 0, maxLagMs: 0, driftMaxMs: 0, driftChunks: 0,
     firstCapUs: null, lastCapUs: null, lastDurUs: 0, prevCapEndUs: null, maxPtsJumpMs: 0,
     since: performance.now(),
   };
@@ -1072,34 +1108,40 @@ async function pumpInput(inp, readable) {
 // Parça sınırlarında önceki örneği (rsPrevL/R) ve kesirli fazı (rsPos) korur;
 // sınır çıtırtısı veya saat kayması üretmez.
 function resample(inp, L, R, rate) {
+  // 4 noktalı kübik (Catmull-Rom) yeniden örnekleme: doğrusal aradeğerlemenin tizleri
+  // yumuşatmasını önler; parçalar arası faz ve 3 örneklik geçmiş korunur (dikişsiz).
   const N = L.length;
   if (!N) return [L, R];
   const ratio = rate / SR;
   if (!inp.rsHasPrev) {
-    inp.rsPrevL = L[0];
-    inp.rsPrevR = R[0];
+    inp.rsHL = [L[0], L[0], L[0]];
+    inp.rsHR = [R[0], R[0], R[0]];
     inp.rsHasPrev = true;
-    inp.rsPos = 1;
+    inp.rsPos = 3; // genişletilmiş dizide L[0]'ın yeri
   }
-  const outCount = Math.max(0, Math.ceil((N - inp.rsPos) / ratio));
-  const oL = new Float32Array(outCount);
-  const oR = new Float32Array(outCount);
-  let x = inp.rsPos;
-  for (let i = 0; i < outCount; i++) {
-    const j = Math.floor(x);
-    const f = x - j;
-    const l0 = j === 0 ? inp.rsPrevL : L[j - 1];
-    const r0 = j === 0 ? inp.rsPrevR : R[j - 1];
-    const l1 = L[j];
-    const r1 = R[j];
-    oL[i] = l0 + (l1 - l0) * f;
-    oR[i] = r0 + (r1 - r0) * f;
-    x += ratio;
+  const eL = new Float32Array(N + 3);
+  const eR = new Float32Array(N + 3);
+  eL.set(inp.rsHL, 0); eL.set(L, 3);
+  eR.set(inp.rsHR, 0); eR.set(R, 3);
+  const cap = Math.max(0, Math.ceil((N + 1 - inp.rsPos) / ratio) + 2);
+  const oL = new Float32Array(cap);
+  const oR = new Float32Array(cap);
+  let q = inp.rsPos;
+  let k = 0;
+  while (k < cap && Math.floor(q) + 2 <= N + 2) {
+    const j = Math.floor(q);
+    const f = q - j;
+    const a0 = eL[j - 1], a1 = eL[j], a2 = eL[j + 1], a3 = eL[j + 2];
+    oL[k] = a1 + 0.5 * f * (a2 - a0 + f * (2 * a0 - 5 * a1 + 4 * a2 - a3 + f * (3 * (a1 - a2) + a3 - a0)));
+    const b0 = eR[j - 1], b1 = eR[j], b2 = eR[j + 1], b3 = eR[j + 2];
+    oR[k] = b1 + 0.5 * f * (b2 - b0 + f * (2 * b0 - 5 * b1 + 4 * b2 - b3 + f * (3 * (b1 - b2) + b3 - b0)));
+    k++;
+    q += ratio;
   }
-  inp.rsPrevL = L[N - 1];
-  inp.rsPrevR = R[N - 1];
-  inp.rsPos = x - N;
-  return [oL, oR];
+  inp.rsHL = [eL[N], eL[N + 1], eL[N + 2]];
+  inp.rsHR = [eR[N], eR[N + 1], eR[N + 2]];
+  inp.rsPos = q - N;
+  return [oL.subarray(0, k), oR.subarray(0, k)];
 }
 
 // Kayıt dışında da (ve kayıt öncesi 3–5 sn sağlık kontrolünde) gelen sesin gerçek saatle
@@ -1161,21 +1203,43 @@ function handleInput(inp, data) {
     R = new Float32Array(n0);
     data.copyTo(R, { planeIndex: 1, format: 'f32-planar' });
   }
-  if (data.sampleRate !== SR) [L, R] = resample(inp, L, R, data.sampleRate);
+  const cap = Number.isFinite(data.timestamp) ? data.timestamp : null;
+  // Saat kayması düzeltmesi: zaman damgasının işaret ettiği konum ile yazma imleci arasındaki
+  // fark küçükse (gerçek kayıp değil, saat kayması) örnekleri çok hafif sıkıştır/uzat.
+  let effRate = data.sampleRate;
+  if (inp.anchored && inp.useCap && cap !== null) {
+    const drift = Math.round((((cap + inp.offset) * SR) / 1e6)) - inp.nextPos; // + : daha çok örnek gerek
+    const ad = Math.abs(drift);
+    if (ad <= RESYNC_FRAMES * 3) {
+      if (!inp.driftOn && ad > DRIFT_ON) inp.driftOn = true;
+      else if (inp.driftOn && ad < DRIFT_OFF) inp.driftOn = false;
+      if (inp.driftOn) {
+        const corr = Math.max(-DRIFT_MAX, Math.min(DRIFT_MAX, drift / (SR * 8)));
+        effRate = data.sampleRate / (1 + corr);
+        inp.diag.driftMaxMs = Math.max(inp.diag.driftMaxMs || 0, (ad / SR) * 1000);
+        inp.diag.driftChunks = (inp.diag.driftChunks || 0) + 1;
+      }
+    }
+  }
+  if (effRate !== SR) [L, R] = resample(inp, L, R, effRate);
+  else inp.rsHasPrev = false; // düzeltme bitince yeniden örnekleyici durumu bayatlamasın
   const n = L.length;
   const durUs = (n / SR) * 1e6;
-  const cap = Number.isFinite(data.timestamp) ? data.timestamp : null;
   const arrivalUs = (now - s.t0) * 1000 - durUs;
   const dg = inp.diag;
   dg.chunks++;
   dg.frames += n;
   inp.rateWinGotMs += (n / SR) * 1000;
+  let realJumpMs = 0;
+  let pendingGap = null;
   if (cap !== null) {
     if (dg.firstCapUs === null) dg.firstCapUs = cap;
     if (dg.prevCapEndUs !== null) {
-      dg.maxPtsJumpMs = Math.max(dg.maxPtsJumpMs, (cap - dg.prevCapEndUs) / 1000);
+      realJumpMs = (cap - dg.prevCapEndUs) / 1000;
+      dg.maxPtsJumpMs = Math.max(dg.maxPtsJumpMs, realJumpMs);
     }
-    dg.prevCapEndUs = cap + durUs;
+    // Bir sonraki parçanın beklenen başı: GİRİŞ örnek sayısıyla (düzeltilmiş çıktıyla değil).
+    dg.prevCapEndUs = cap + (n0 / (data.sampleRate || SR)) * 1e6;
     dg.lastCapUs = cap;
     dg.lastDurUs = durUs;
   }
@@ -1197,8 +1261,16 @@ function handleInput(inp, data) {
         // Not: Windows masaüstü sesi (sys / WASAPI loopback) hiçbir uygulama ses çalmazken
         // doğal olarak paket göndermez ve ses başladığında zaman damgası sıçrar; bu normal
         // sessizliktir. Yalnızca mikrofondaki (mic) kopma gerçek ses kaybıdır.
-        if (inp.kind === 'mic' && rec && !rec.paused && diff > Math.round(SR * 0.045)
-            && now - (inp.lastGapPost || 0) > 2500) {
+        // Alarm yalnızca GERÇEK veri kaybında (tek seferde büyük zaman damgası sıçraması).
+        // Kısa kopmalar (<= CONCEAL_MAX) Bandicam/OBS gibi sessizce kapatılır: boşluk, kopmadan
+        // hemen önceki sesle (ileri-geri dalga tekrarı + sönümleme) doldurulur, dikişler yumuşatılır.
+        // Kırmızı alarm yalnızca duyulacak büyüklükteki kayıplarda çıkar.
+        if (inp.kind === 'mic' && diff <= CONCEAL_MAX && inp.histN > 0) {
+          pendingGap = { start: inp.nextPos, len: diff };
+          dg.concealed = (dg.concealed || 0) + 1;
+          dg.concealedMs = (dg.concealedMs || 0) + (diff / SR) * 1000;
+        } else if (inp.kind === 'mic' && rec && !rec.paused && diff > Math.round(SR * 0.045)
+            && realJumpMs > REAL_GAP_MS && now - (inp.lastGapPost || 0) > 2500) {
           inp.lastGapPost = now;
           post('audio-gap', { kind: 'pts-jump', ms: Math.round((diff / SR) * 1000), track: inp.kind });
         }
@@ -1210,11 +1282,59 @@ function handleInput(inp, data) {
   if (inp.ns) [L, R] = inp.ns.run(L, R);
   const m = L.length;
   const gain = gains[inp.kind];
+  if (pendingGap) {
+    const [fL, fR] = concealGap(inp, pendingGap.len, L, R);
+    for (const track of s.audio) {
+      if (track.sources.includes(inp.kind)) mixWrite(track, inp.kind, pendingGap.start, fL, fR, pendingGap.len, gain, now);
+    }
+  }
   for (const track of s.audio) {
     if (track.sources.includes(inp.kind)) mixWrite(track, inp.kind, inp.nextPos, L, R, m, gain, now);
   }
+  pushHistory(inp, L, R);
   inp.nextPos += m;
   flushAudio(s, now);
+}
+
+// Son 50 ms'lik işlenmiş ses (kazanç öncesi): kopma olursa boşluğu bununla örteriz.
+function pushHistory(inp, L, R) {
+  if (!inp.histL) { inp.histL = new Float32Array(HIST); inp.histR = new Float32Array(HIST); inp.histN = 0; }
+  const n = L.length;
+  if (n >= HIST) {
+    inp.histL.set(L.subarray(n - HIST)); inp.histR.set(R.subarray(n - HIST)); inp.histN = HIST;
+    return;
+  }
+  const keep = Math.min(inp.histN, HIST - n);
+  inp.histL.copyWithin(0, inp.histN - keep, inp.histN); inp.histR.copyWithin(0, inp.histN - keep, inp.histN);
+  inp.histL.set(L, keep); inp.histR.set(R, keep);
+  inp.histN = keep + n;
+}
+
+// Boşluk dolgusu: geçmişin son SEG örneğini ileri-geri (ping-pong) okuyarak süreklilik bozulmadan
+// uzat, boşluk boyunca %100'den %35'e sönümle; yeni parçanın ilk XF örneğiyle çapraz geçiş yap
+// (L/R yerinde değiştirilir). Örnek değeri her yerde süreklidir: tık/çıt sesi oluşmaz.
+function concealGap(inp, g, L, R) {
+  const N = inp.histN;
+  const seg = Math.min(N, CONCEAL_SEG);
+  const base = N - seg;
+  const total = g + XF;
+  const oL = new Float32Array(total), oR = new Float32Array(total);
+  let idx = N - 1, dir = -1;
+  for (let i = 0; i < total; i++) {
+    idx += dir;
+    if (idx < base) { idx = base + 1; dir = 1; } else if (idx >= N) { idx = N - 2; dir = -1; }
+    idx = Math.max(base, Math.min(N - 1, idx));
+    const k = 1 - 0.65 * Math.min(1, i / Math.max(1, g));
+    oL[i] = inp.histL[idx] * k;
+    oR[i] = inp.histR[idx] * k;
+  }
+  const xf = Math.min(XF, L.length);
+  for (let i = 0; i < xf; i++) {
+    const w = 0.5 - 0.5 * Math.cos((Math.PI * (i + 1)) / (xf + 1)); // 0 -> 1
+    L[i] = L[i] * w + oL[g + i] * (1 - w);
+    R[i] = R[i] * w + oR[g + i] * (1 - w);
+  }
+  return [oL.subarray(0, g), oR.subarray(0, g)];
 }
 
 function mixWrite(track, kind, pos, L, R, n, gain, now) {
@@ -1798,7 +1918,9 @@ function startStats() {
         message: `[yakalama ${inp.kind}] duvar=${wallS.toFixed(2)}s örnek=${got.toFixed(2)}s `
           + `tsAralık=${tsSpanS.toFixed(2)}s parça=${dg.chunks} sr=${inp.sampleRate}Hz `
           + `enBüyükTsSıçraması=${Math.round(dg.maxPtsJumpMs)}ms hizalama=${dg.resyncs} `
-          + `boşluk=${Math.round((dg.gapFrames / SR) * 1000)}ms gecikme=${Math.round(dg.maxLagMs)}ms`
+          + `boşluk=${Math.round((dg.gapFrames / SR) * 1000)}ms gecikme=${Math.round(dg.maxLagMs)}ms `
+          + `saatKayması=${(dg.driftMaxMs || 0).toFixed(1)}ms düzeltilenParça=${dg.driftChunks || 0} `
+          + `örtülenKopma=${dg.concealed || 0} (${Math.round(dg.concealedMs || 0)}ms)`
           + `${inp.ns ? ' RNNoise=açık' : ''}`,
       });
       inp.diag = newDiag();
@@ -1924,8 +2046,18 @@ const handlers = {
       healthProbe.cancelled = true;
       if (healthProbe.cancelResolve) healthProbe.cancelResolve();
     }
+    prepareWanted = false;
+    discardPreparedVideo();
   },
-  'prepare-video': scheduleVideoPreparation,
+  'prepare-video'() {
+    if (config.audioOnly) return;
+    prepareWanted = true;
+    scheduleVideoPreparation();
+  },
+  'discard-video'() {
+    prepareWanted = false;
+    discardPreparedVideo();
+  },
   'session-stop': stopSession,
   'rec-start': startRec,
   'rec-stop': stopRec,

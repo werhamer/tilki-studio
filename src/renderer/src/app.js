@@ -36,7 +36,7 @@ async function save(patch) {
   settings = await api.setSettings(patch);
   if (engine) {
     engine.settings = settings;
-    if (['codec', 'container', 'fps', 'quality', 'resolution'].some((key) => Object.hasOwn(patch, key))) {
+    if (['codec', 'container', 'fps', 'quality', 'resolution', 'recordMode'].some((key) => Object.hasOwn(patch, key))) {
       engine.pushConfig();
     }
   }
@@ -201,16 +201,19 @@ function fitStage() {
 function renderSourceCard() {
   const src = engine.source;
   const { srcW, srcH, outW, outH } = engine.dims;
+  const audioMode = settings.recordMode === 'audio';
   $('stage').classList.toggle('empty', !src);
   $('sourceName').textContent = src ? src.name : t('source.none');
   const parts = [];
-  if (src && srcW) parts.push(`${srcW}×${srcH}`);
+  const dispW = (!audioMode && srcW) || (src && src.width) || 0;
+  const dispH = (!audioMode && srcH) || (src && src.height) || 0;
+  if (src && dispW && dispH) parts.push(`${dispW}×${dispH}`);
   if (src && engine.crop) parts.push(t('source.cropped'));
   $('sourceSub').textContent = parts.join(' · ');
   const listed = src && sources.find((s) => s.id === src.id);
   $('sourceThumb').style.backgroundImage = listed && listed.thumbnail ? `url("${listed.thumbnail}")` : '';
   const badge = $('dimBadge');
-  badge.hidden = !src || !outW;
+  badge.hidden = !src || !srcW || !outW || audioMode;
   badge.textContent = `${outW}×${outH}`;
   $('btnCrop').classList.toggle('active', !!engine.crop || !!ui.cropEdit);
 }
@@ -235,7 +238,7 @@ function render() {
   $('btnReplaySave').disabled = !engine.replayOn || ui.replayBusy;
   $('btnReplaySave').classList.toggle('on', engine.replayOn);
   $('btnReplaySave2').disabled = !engine.replayOn || ui.replayBusy;
-  $('btnShot').disabled = !engine.source;
+  $('btnShot').disabled = !engine.source || settings.recordMode === 'audio';
 
   const timer = $('timer');
   timer.textContent = fmtTime(recording && recStats ? recStats.duration : 0);
@@ -311,7 +314,7 @@ function render() {
   // kilitler
   for (const card of document.querySelectorAll('[data-lockable]')) card.classList.toggle('locked', session);
   $('settingsLock').hidden = !session;
-  $('btnCrop').disabled = session || !engine.source;
+  $('btnCrop').disabled = session || !engine.source || audioMode;
 }
 
 function pushAppState() {
@@ -444,6 +447,7 @@ async function toggleRecord() {
       return;
     }
     if (!health || !health.ok) {
+      engine.discardPreparedVideo();
       ui.state = 'idle';
       ui.lastError = (health && health.code) || 'audio-health-failed';
       render();
@@ -577,9 +581,16 @@ async function takeShot() {
 
 async function chooseSource(source, { quiet = false } = {}) {
   try {
-    await engine.setSource({ id: source.id, name: source.name, type: source.type });
+    await engine.setSource({
+      id: source.id,
+      name: source.name,
+      type: source.type,
+      width: source.width || null,
+      height: source.height || null,
+    });
     await save({ lastSourceId: source.id });
   } catch (err) {
+    api.log('error', `kaynak yakalanamadı (${source && source.id}): ${err && err.message}`);
     if (!quiet) toast({ title: t('source.failed'), sub: String(err && err.message), kind: 'error' });
     return false;
   }
@@ -998,6 +1009,7 @@ function bindAudio() {
     if (!button || button.disabled || engine.sessionActive || ui.state !== 'idle') return;
     const mode = button.dataset.value;
     if (mode === settings.recordMode) return;
+    if (mode === 'audio' && ui.cropEdit) endCropEdit(false);
     if (mode === 'audio' && engine.replayOn) {
       await setReplay(false);
       toast({ title: t('mode.replayOff'), kind: 'info' });
@@ -1007,8 +1019,10 @@ function bindAudio() {
     engine.setPreviewVisible(!ui.hidden && mode !== 'audio');
     // Ekran yakalamayı yeni moda göre (ses: 1 fps küçük, görüntü: tam) yeniden aç.
     if (engine.source && engine.sourceMode !== mode) {
-      await chooseSource({ ...engine.source }, { quiet: true });
+      await chooseSource({ ...engine.source }, { quiet: false });
     }
+    renderSourceCard();
+    renderQualityHint();
     render();
   });
   $('micDevice').addEventListener('change', async (event) => {
@@ -1188,8 +1202,8 @@ function renderCodecOptions() {
 }
 
 function renderQualityHint() {
-  const width = engine.dims.srcW ? engine.dims.outW : 1920;
-  const height = engine.dims.srcH ? engine.dims.outH : 1080;
+  const width = engine.dims.srcW ? engine.dims.outW : (engine.source && engine.source.width) || 1920;
+  const height = engine.dims.srcH ? engine.dims.outH : (engine.source && engine.source.height) || 1080;
   const bitrate = targetBitrate(width, height, settings.fps, settings.quality, settings.codec);
   $('qualityHint').textContent = t('quality.estimate', {
     width, height, fps: settings.fps,
@@ -1215,7 +1229,6 @@ function renderSettings() {
   $('setMinimize').checked = settings.minimizeOnRecord;
   $('setFolderPath').textContent = settings.outputDir;
   renderCodecOptions();
-  renderQualityHint();
   renderQualityHint();
   for (const button of document.querySelectorAll('.hotkey')) {
     button.textContent = settings.hotkeys[button.dataset.hotkey] || t('hotkey.none');
@@ -1404,8 +1417,6 @@ function bindUi() {
     button.addEventListener('click', () => showView(button.dataset.view));
   }
   $('btnRec').addEventListener('click', toggleRecord);
-  $('btnRec').addEventListener('pointerenter', () => engine.prepareVideo());
-  $('btnRec').addEventListener('focus', () => engine.prepareVideo());
   $('btnPause').addEventListener('click', togglePause);
   $('btnShot').addEventListener('click', takeShot);
   $('btnReplaySave').addEventListener('click', saveReplay);
@@ -1858,9 +1869,17 @@ async function selftest() {
       await wait(600);
       result.cropDims = engine.dims;
     }
+    if (opts.switchFromAudio) {
+      // Test: "Sadece ses" modunda açıldıktan sonra arayüzden "Görüntü + ses"e geçişte
+      // ekran yakalamasının 320×180 @ 1 fps'te takılı kalmadığını doğrula.
+      $('recMode').querySelector('[data-value="video"]').click();
+      await wait(900);
+      result.switchedDims = engine.dims;
+    }
     if (opts.audioOnly) {
       settings.recordMode = 'audio';
       engine.settings = settings;
+      engine.pushConfig();
     }
     await toggleRecord(); // arayüzdeki kayıt düğmesiyle aynı yol
     result.audioHealth = ui.lastHealth || null;
@@ -1877,6 +1896,12 @@ async function selftest() {
       result.gpuCrashed = await api.crashGpuForTest();
       await wait(2800);
       result.sessionAfterGpuCrash = engine.sessionInfo;
+    }
+    if (opts.holdSeconds) {
+      // Yük testi: kaydı uzun tut, gerçek ses kesintilerini say.
+      result.audioProblems = [];
+      engine.addEventListener('audio-problem', (e) => result.audioProblems.push(e.detail));
+      await wait(opts.holdSeconds * 1000);
     }
     if (opts.micDrop && engine.micStream) {
       // Mikrofonun kayıt ortasında kopmasını taklit et; otomatik geri bağlanmalı.
@@ -1963,6 +1988,7 @@ async function boot() {
 
   engine = new Engine($('preview'));
   await engine.init(settings);
+  engine.setPreviewVisible(settings.recordMode !== 'audio');
   if (appInfo.selftest) {
     // Test ve tanıtım görüntüsü düzeneği için (yalnızca test modlarında).
     window.__tilki = {

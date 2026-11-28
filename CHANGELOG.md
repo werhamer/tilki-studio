@@ -1,5 +1,17 @@
 # Değişiklik günlüğü
 
+## 0.1.8
+
+- **Geliştirme: Kısa mikrofon kopmaları artık duyulmuyor (Bandicam/OBS yaklaşımı).** USB ses aygıtı ya da sürücü 120 ms'ye kadar veri kaçırırsa boşluk sessizlik olarak kalmaz; kopmadan hemen önceki 20 ms ileri-geri okunarak sönümlenen bir dolguyla örtülür ve yeni sese 4 ms çapraz geçişle bağlanır (tık/çıt yok). Bu kısa kopmalar kırmızı uyarı göstermez, yalnızca tanı günlüğüne `örtülenKopma` olarak yazılır; uyarı daha uzun, gerçekten duyulacak kayıplar için kalır.
+- **Geliştirme: Tilki Studio'nun ses servisi, sekme ve GPU süreçleri yüksek önceliğe alınır.** Bilgisayar render/yapay zekâ/oyunla yoğunken mikrofon verisinin sıra beklemesi azalır (yük testinde ses gecikmesi 10–32 ms'den 0–6 ms'ye indi). Yönetici izni gerekmez.
+
+- **Düzeltme: "SES KAYDINDA KESİNTİ VAR! 40–46 ms" uyarısının ve kayıttaki o kısa sessizliğin asıl sebebi giderildi.** Ses kaybolmuyordu: USB mikrofonun saati bilgisayar saatinden ~150–200 ppm farklı çalıştığı için zaman damgası ile örnek sayısı arasındaki fark birikiyor, 40 ms'ye ulaşınca karıştırıcı araya kendisi sessizlik yazıp alarm veriyordu (günlüklerde `enBüyükTsSıçraması=1ms` iken `boşluk=40ms`). Artık bu kayma, duyulamayacak kadar küçük (en fazla %0,08) bir hız düzeltmesiyle sürekli eritilir; ses-görüntü senkronu korunur, araya sessizlik girmez. Uyarı yalnızca gerçek veri kaybında (tek seferde >30 ms zaman damgası sıçraması) çıkar. Yeniden örnekleyici doğrusal yerine 4 noktalı kübik aradeğerlemeye geçti (tizler yumuşamaz). Tanı günlüğüne `saatKayması` ve `düzeltilenParça` eklendi.
+
+- **Düzeltme: "Sadece ses" modundan "Görüntü + ses" moduna geçince videonun 320×180 çözünürlükte ve 1 fps olarak kaydedilmesi giderildi.** Chromium masaüstü yakalayıcısı aynı kaynak kimliği açıkken yeni `getUserMedia` çağrıldığında eski 320×180 @ 1 fps yakalayıcıyı yeniden kullanıyordu; aynı durum kare hızı (30 → 60 → 120 fps) değişiminde de yaşanabiliyordu. Artık yeni akış açılmadan önce eski akış ve okuyucuları tamamen kapatılır, ekran kaynaklarında tam çözünürlük zorunlu kılınır ve kayıt başlamadan önce aktif akışın mod/çözünürlük doğrulaması yapılır.
+- **Düzeltme: Sadece ses modunda sahte 320×180 video akışının arayüz boyutunu bozması ve arka planda GPU kodlayıcı çökmesi (`exitCode 34`) önlendi.** Sadece ses modunda ekran yakalama kareleri artık kayıt motoruna aktarılmaz, Kaynak kartında ekranın gerçek çözünürlüğü gösterilir ve boşta gereksiz donanım `VideoEncoder` oturumu açılıp kapatılmaz.
+- **Düzeltme: Ölçekli kayıtlarda (ör. 1080p ekranda 720p kayıt) hareketsiz masaüstünde ilk karelerin siyah çıkabilmesi ve kaynak yeni açıldığında ilk kare gelmeden oturumun eski boyutta kilitlenmesi önlendi.**
+- **Geliştirme: H.264 seviye seçimi ve bit hızı eğrisi iyileştirildi.** ITU-T H.264 seviye eşikleri küçük pencerelerden 4K120'ye kadar tam uyumlu hale getirildi; 30 fps ekran kayıtlarında küçük arayüz yazılarının daha keskin çıkması için kare başına bit bütçesi iyileştirildi.
+
 ## 0.1.7
 
 - **Düzeltme: GPU süreci çöktüğünde (exitCode 34) kayıt bölünmüyor.** Windows'ta GPU sürecinde

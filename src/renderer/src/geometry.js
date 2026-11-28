@@ -31,6 +31,9 @@ export const CODEC_EFFICIENCY = { h264: 1, hevc: 0.65, av1: 0.6, vp9: 0.7, vp8: 
 
 export function targetBitrate(width, height, fps, quality, codec) {
   const bpp = QUALITY_BPP[quality] || QUALITY_BPP.high;
-  const raw = width * height * fps * bpp * (CODEC_EFFICIENCY[codec] || 1);
+  // 30 fps'de küçük ekran yazılarını bulanıklaştırmamak, 120 fps'de ise dosyayı
+  // gereksiz şişirmemek için kare hızı doğrusal değil 0.75 üssüyle ölçeklenir.
+  const effectiveFps = 60 * Math.pow(Math.max(1, fps) / 60, 0.75);
+  const raw = width * height * effectiveFps * bpp * (CODEC_EFFICIENCY[codec] || 1);
   return Math.round(Math.min(120e6, Math.max(1.5e6, raw)));
 }

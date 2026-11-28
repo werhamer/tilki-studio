@@ -881,6 +881,31 @@ if (!app.requestSingleInstanceLock()) {
     }
   });
 
+  // Bilgisayar yoğunken (render, yapay zekâ, oyun) mikrofon verisi Chromium'un ses servisi ->
+  // sekme -> worker zincirinde sıra bekleyip parça kaybediyordu (gerçek 50 ms kesintiler).
+  // Bandicam/OBS gibi: kendi süreçlerimizi yüksek önceliğe al. Yeni doğan süreçler (GPU/ses servisi
+  // yeniden başlarsa) her 3 sn'de yakalanır. Yönetici izni gerekmez (REALTIME değil, HIGH).
+  const boosted = new Set();
+  function boostPriority() {
+    if (process.env.TILKI_NO_BOOST) return; // yalnızca A/B testi için
+    let metrics = [];
+    try { metrics = app.getAppMetrics(); } catch { return; }
+    for (const m of metrics) {
+      if (boosted.has(m.pid)) continue;
+      const want = m.type === 'Browser' ? os.constants.priority.PRIORITY_ABOVE_NORMAL
+        : (m.type === 'Utility' || m.type === 'Tab' || m.type === 'GPU') ? os.constants.priority.PRIORITY_HIGH : null;
+      if (want === null) continue;
+      try {
+        os.setPriority(m.pid, want);
+        boosted.add(m.pid);
+        console.log(`[öncelik] ${m.type}${m.serviceName ? ' (' + m.serviceName + ')' : ''} pid=${m.pid} -> ${want === os.constants.priority.PRIORITY_HIGH ? 'YÜKSEK' : 'NORMAL ÜSTÜ'}`);
+      } catch (e) {
+        boosted.add(m.pid);
+        console.log(`[öncelik] ${m.type} pid=${m.pid} ayarlanamadı: ${e.message}`);
+      }
+    }
+  }
+
   app.whenReady().then(() => {
     openLog();
     console.log(`[start] Tilki Studio ${app.getVersion()} · Electron ${process.versions.electron} · ${process.execPath}`);
@@ -903,6 +928,8 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     createWindow();
     if (!ISOLATED) buildTray();
+    boostPriority();
+    setInterval(boostPriority, 3000);
     if (SHOTS) captureViews().catch((err) => console.error(err)).finally(() => app.exit(0));
   });
 

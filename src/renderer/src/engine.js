@@ -47,7 +47,9 @@ export class Engine extends EventTarget {
     this.calls = new Map();
     this.callId = 0;
 
-    this.source = null; // { id, name, type }
+    this.source = null; // { id, name, type, width, height }
+    this.sourceMode = null;
+    this.sourceBusy = null;
     this.screenStream = null;
     this.camStream = null;
     this.micStream = null;
@@ -177,6 +179,10 @@ export class Engine extends EventTarget {
         break;
       case 'dims':
         this.dims = { outW: msg.outW, outH: msg.outH, srcW: msg.srcW, srcH: msg.srcH };
+        if (this.source && msg.srcW > 0 && msg.srcH > 0) {
+          this.source.width = msg.srcW;
+          this.source.height = msg.srcH;
+        }
         this.emit('dims', this.dims);
         break;
       case 'log':
@@ -212,14 +218,19 @@ export class Engine extends EventTarget {
   }
 
   pushConfig() {
-    const { codec, container, fps, quality, resolution } = this.settings;
+    const { codec, container, fps, quality, resolution, recordMode } = this.settings;
     const { video } = CODEC_ORDER[container] || CODEC_ORDER.mp4;
     const videoOrder = video.includes(codec) ? [codec, ...video.filter((item) => item !== codec)] : video;
-    this.send('config', { config: { fps, resolution, quality, videoOrder } });
+    this.send('config', { config: { fps, resolution, quality, videoOrder, audioOnly: recordMode === 'audio' } });
   }
 
   prepareVideo() {
+    if (this.settings && this.settings.recordMode === 'audio') return;
     this.send('prepare-video');
+  }
+
+  discardPreparedVideo() {
+    this.send('discard-video');
   }
 
   pushLayout() {
@@ -242,67 +253,146 @@ export class Engine extends EventTarget {
 
   // ---------------------------------------------------------------- ekran kaynağı
 
-  async setSource(source) {
+  // Eşzamanlı mod/FPS/kaynak geçişlerinin getUserMedia çağrılarını yarıştırmaması için sıraya koy.
+  setSource(source) {
+    const run = (this.sourceBusy || Promise.resolve()).then(() => this._openSource(source));
+    this.sourceBusy = run.catch(() => {});
+    return run;
+  }
+
+  async _openSource(source) {
     const fps = this.settings.fps;
     // Sadece ses modunda görüntü kaydedilmez; ekran yakalama yalnızca sistem sesi için
     // açık tutulur ve en küçük boyuta / 1 fps'e indirilir. Böylece ekran kartı (ve onun
     // çökmeleri) ses kaydını etkilemez.
     const audioMode = this.settings.recordMode === 'audio';
-    this.sourceMode = audioMode ? 'audio' : 'video';
-    const video = {
-      mandatory: {
-        chromeMediaSource: 'desktop',
-        chromeMediaSourceId: source.id,
-        maxWidth: audioMode ? 320 : 7680,
-        maxHeight: audioMode ? 180 : 4320,
-        maxFrameRate: audioMode ? 1 : fps,
-      },
-    };
-    let stream;
-    let withAudio = true;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { mandatory: { chromeMediaSource: 'desktop' } },
-        video,
-      });
-    } catch {
-      // Sistem sesi alınamadıysa yalnızca görüntüyle devam et.
-      withAudio = false;
-      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video });
+    const nextMode = audioMode ? 'audio' : 'video';
+    const prevSource = this.source;
+
+    // KRİTİK: Chromium aynı masaüstü kaynak kimliği (ör. screen:0:0) hâlâ açıkken yeni
+    // getUserMedia çağrıldığında mevcut yakalayıcıyı (ör. 320×180 @ 1 fps ya da eski FPS)
+    // yeniden kullanır. Bu yüzden yeni akışı açmadan ÖNCE eski akışı ve okuyucularını
+    // tamamen kapatıp serbest bırakıyoruz.
+    const old = this.screenStream;
+    this.screenStream = null;
+    this.sourceMode = null;
+    if (this.sys.node) this.sys.node.disconnect();
+    this.sys.node = null;
+    this.systemAvailable = false;
+    this.sendInput('sys', null);
+    this.send('screen', { readable: null });
+    if (old) {
+      stopStream(old);
+      await new Promise((resolve) => setTimeout(resolve, 80));
     }
 
-    const old = this.screenStream;
-    this.screenStream = stream;
-    this.source = source;
-    if (!this.sessionActive) this.crop = null;
+    const buildVideo = (id, enforceMin) => {
+      const mandatory = {
+        chromeMediaSource: 'desktop',
+        chromeMediaSourceId: id,
+        maxWidth: audioMode ? 320 : Math.max(7680, source.width || 0),
+        maxHeight: audioMode ? 180 : Math.max(4320, source.height || 0),
+        maxFrameRate: audioMode ? 1 : fps,
+      };
+      if (!audioMode && enforceMin && source.type === 'screen') {
+        mandatory.minWidth = source.width ? Math.min(source.width, 640) : 640;
+        mandatory.minHeight = source.height ? Math.min(source.height, 360) : 360;
+      }
+      return { mandatory };
+    };
 
-    const track = stream.getVideoTracks()[0];
+    const acquire = async (id, enforceMin) => {
+      const video = buildVideo(id, enforceMin);
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({
+          audio: { mandatory: { chromeMediaSource: 'desktop' } },
+          video,
+        });
+        return { stream: s, withAudio: true };
+      } catch {
+        // Sistem sesi alınamadıysa yalnızca görüntüyle devam et.
+        const s = await navigator.mediaDevices.getUserMedia({ audio: false, video });
+        return { stream: s, withAudio: false };
+      }
+    };
+
+    let target = { ...source };
+    let opened;
+    try {
+      try {
+        opened = await acquire(target.id, true);
+      } catch (err) {
+        if (!audioMode && target.type === 'screen') {
+          // Olağandışı küçük sanal ekran veya yenilenmiş ekran kimliği için geri dönüş.
+          try {
+            opened = await acquire(target.id, false);
+          } catch {
+            const freshList = await api.listSources().catch(() => []);
+            const fresh = freshList.find((s) => s.id === target.id)
+              || freshList.find((s) => s.type === 'screen' && s.primary)
+              || freshList.find((s) => s.type === 'screen');
+            if (!fresh) throw err;
+            target = { ...target, id: fresh.id, width: fresh.width || target.width, height: fresh.height || target.height };
+            opened = await acquire(target.id, true);
+          }
+        } else {
+          throw err;
+        }
+      }
+    } catch (err) {
+      this.source = null;
+      this.emit('source', { source: null, systemAvailable: false });
+      throw err;
+    }
+
+    let { stream, withAudio } = opened;
+    let track = stream.getVideoTracks()[0];
+    let st = track ? track.getSettings() : {};
+    // Ek güvenlik: video modunda ekran yakalaması hâlâ 320×180 döndüyse zorla yeniden aç.
+    if (!audioMode && target.type === 'screen' && st.width && st.width <= 320) {
+      stopStream(stream);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      ({ stream, withAudio } = await acquire(target.id, true));
+      track = stream.getVideoTracks()[0];
+      st = track ? track.getSettings() : {};
+    }
+
+    this.screenStream = stream;
+    this.source = target;
+    this.sourceMode = nextMode;
+    if (!this.sessionActive && (!prevSource || prevSource.id !== target.id)) this.crop = null;
+
     track.contentHint = 'detail';
     track.addEventListener('ended', () => {
       if (this.screenStream !== stream) return;
       this.clearSource();
       this.emit('source-ended', {});
     });
-    const processor = new MediaStreamTrackProcessor({ track, maxBufferSize: 2 });
-    this.send('screen', { readable: processor.readable }, [processor.readable]);
-    this.pushLayout();
 
-    if (this.sys.node) this.sys.node.disconnect();
-    this.sys.node = null;
+    // Sadece ses modunda 320×180 sahte video akışını worker'a göndermeyiz: böylece
+    // ne çıktı boyutu 320×180'e düşer ne de boşuna 320×180 donanım kodlayıcı açılır.
+    if (!audioMode) {
+      const processor = new MediaStreamTrackProcessor({ track, maxBufferSize: 2 });
+      this.send('screen', { readable: processor.readable }, [processor.readable]);
+      this.pushLayout();
+    }
+
     this.systemAvailable = withAudio && stream.getAudioTracks().length > 0;
     if (this.systemAvailable) {
       this.sys.node = this.audio.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
       this.sys.node.connect(this.sys.gain);
     }
     this.sendInput('sys', this.systemAvailable ? stream.getAudioTracks()[0] : null);
-    stopStream(old);
-    this.emit('source', { source, systemAvailable: this.systemAvailable });
+    const knownDim = target.width && target.height ? `${target.width}x${target.height}` : `${st.width || '?'}x${st.height || '?'}`;
+    api.log('info', `ekran yakalandı: id=${target.id} mod=${nextMode} boyut=${knownDim} fps=${st.frameRate || '?'} sistemSesi=${this.systemAvailable}`);
+    this.emit('source', { source: target, systemAvailable: this.systemAvailable });
   }
 
   clearSource() {
     stopStream(this.screenStream);
     this.screenStream = null;
     this.source = null;
+    this.sourceMode = null;
     if (this.sys.node) this.sys.node.disconnect();
     this.sys.node = null;
     this.systemAvailable = false;
@@ -519,8 +609,19 @@ export class Engine extends EventTarget {
 
   async ensureSession() {
     if (this.sessionClosing) await this.sessionClosing;
+    if (this.sourceBusy) await this.sourceBusy;
     if (this.sessionInfo) return this.sessionInfo;
-    if (!this.screenStream && this.settings.recordMode !== 'audio') throw new Error('no-source');
+    const audioOnly = this.settings.recordMode === 'audio';
+    if (!audioOnly) {
+      if (!this.source) throw new Error('no-source');
+      const track = this.screenStream && this.screenStream.getVideoTracks()[0];
+      const st = track ? track.getSettings() : null;
+      const staleLowRes = this.source.type === 'screen' && st && st.width && st.width <= 320;
+      if (!track || track.readyState === 'ended' || this.sourceMode !== 'video' || staleLowRes) {
+        await this.setSource(this.source);
+      }
+      if (!this.screenStream) throw new Error('no-source');
+    }
     if (!this.sessionPromise) {
       this.sessionPromise = this.openSession().finally(() => { this.sessionPromise = null; });
     }
